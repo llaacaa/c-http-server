@@ -2,9 +2,51 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define PORT 8080
+#define MAX_REQUEST 8192
+
+ssize_t read_request(int fd, char *buf, size_t cap) {
+    size_t total = 0;
+
+    while (total < cap - 1) {
+        ssize_t n = recv(fd, buf + total, cap - 1 - total, 0);
+
+        if (n < 0) {
+            perror("recv");
+            return 0;
+        }
+        if (n == 0) {
+            printf("client hung up\n");
+            return 0;
+        }
+
+        total += n;
+        buf[total] = '\0';
+        printf("  recv() got %zd bytes (total %zu)\n", n, total);
+
+        if (strstr(buf, "\r\n\r\n") != NULL) {
+            return total;
+        }
+    }
+    return -1;
+}
+
+int send_all(int fd, const char *buf, size_t len) {
+    size_t sent = 0;
+
+    while (sent < len) {
+        size_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            perror("send");
+            return -1;
+        }
+        sent += n;
+    }
+    return 0;
+}
 
 int main(void) {
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -48,12 +90,30 @@ int main(void) {
             continue;
         }
 
-        char request[4096];
-        ssize_t n = recv(client_fd, request, sizeof request - 1, 0);
-        if (n > 0) {
-            request[n] = '\0';
-            printf("----- request -----\n%s", request);
+        struct timeval timeout = {0};
+        timeout.tv_sec = 5;
+        setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                   sizeof timeout);
+
+        char request[MAX_REQUEST];
+        ssize_t n = read_request(client_fd, request, sizeof request);
+
+        if (n == 0) {
+            close(client_fd);
+            continue;
         }
+        if (n < 0) {
+            const char *too_big =
+                "HTTP/1.1 431 Request Header Fields Too Large\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n"
+                "\r\n";
+            send_all(client_fd, too_big, strlen(too_big));
+            close(client_fd);
+            continue;
+        }
+
+        printf("----- request (%zd bytes) -----\n%s", n, request);
 
         const char *body = "Hello from my C server!\n";
         char response[1024];
