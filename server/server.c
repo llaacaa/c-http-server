@@ -12,6 +12,7 @@ ssize_t read_request(int fd, char *buf, size_t cap) {
     size_t total = 0;
 
     while (total < cap - 1) {
+        if (cap == 0) return -1;
         ssize_t n = recv(fd, buf + total, cap - 1 - total, 0);
 
         if (n < 0) {
@@ -38,7 +39,7 @@ int send_all(int fd, const char *buf, size_t len) {
     size_t sent = 0;
 
     while (sent < len) {
-        size_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
+        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
         if (n < 0) {
             perror("send");
             return -1;
@@ -125,7 +126,7 @@ int main(void) {
                            "\r\n"
                            "%s",
                            strlen(body), body);
-        send(client_fd, response, len, 0);
+        send_all(client_fd, response, len);
         close(client_fd);
     }
 }
