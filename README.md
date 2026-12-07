@@ -2,6 +2,11 @@ A minimal HTTP/1.1 server written in C using raw POSIX sockets. No frameworks, n
 
 I built it to understand what web frameworks do under the hood: how a request travels from a TCP connection to a parsed HTTP message, and how a response gets back.
 
+I used the [/teach](https://www.aihero.dev/skills-teach) skill with Claude Code to help me with explaining everything and 
+
+## Acknowledgements
+I used the [/teach](https://www.aihero.dev/skills-teach) skill with Claude Code to help me understand sockets, HTTP and C memory handling while building this project. I wrote the code myself and used the AI to explain concepts and review my work.
+
 ## Requirements
 
 - Linux (developed on Ubuntu under WSL2)
