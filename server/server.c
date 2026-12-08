@@ -130,7 +130,7 @@ const char *status_text(int code) {
 }
 
 int send_response(int fd, int code, const char *body) {
-    char response[4098];
+    char response[4096];
     int len = snprintf(response, sizeof response,
                        "HTTP/1.1 %s\r\n"
                        "Content-Type: text/plain\r\n"
@@ -179,7 +179,7 @@ int main(void) {
         perror("listen");
         return 1;
     }
-    printf("Listening on http:localhost:%d\n", PORT);
+    printf("Listening on http://localhost:%d\n", PORT);
 
     for (;;) {
         int client_fd = accept(server_fd, NULL, NULL);
@@ -196,6 +196,10 @@ int main(void) {
         char request[MAX_REQUEST];
         ssize_t n = read_request(client_fd, request, sizeof request);
 
+        if (n == 0) {
+            close(client_fd);
+            continue;
+        }
         if (n < 0) {
             send_response(client_fd, 431, "Request headers too large\n");
             close(client_fd);
@@ -213,6 +217,22 @@ int main(void) {
         }
 
         printf("%s %s %s\n", req.method, req.target, req.version);
+
+        char path[2048];
+
+        const char *question_mark = strchr(req.target, '?');
+        const char *query = "";
+        if (question_mark != NULL) {
+            // Has a '?'
+            copy_part(path, sizeof path, req.target, question_mark);
+            query = question_mark + 1;
+        } else {
+            // Doesn't have query parameters
+            snprintf(path, sizeof(path), "%s", req.target);
+        }
+        
+        printf("path: %s query: %s\n", path, query);
+
 
         char body[2200];
         snprintf(body, sizeof body, "You asked for: %s %s (%s)\n", req.method,
