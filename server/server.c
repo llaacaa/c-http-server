@@ -8,11 +8,68 @@
 #define PORT 8080
 #define MAX_REQUEST 8192
 
+struct request {
+    char method[16];
+    char target[2048];
+    char version[16];
+};
+
+int copy_part(char *dst, size_t dst_size, const char *start, const char *end) {
+    size_t len = end - start;
+    if (len >= dst_size) {
+        return -1;
+    }
+
+    memcpy(dst, start, len);
+    dst[len] = '\0';
+    return 0;
+}
+
+int parse_request_line(const char *buf, struct request *req) {
+    const char *line_end = strstr(buf, "\r\n");
+    if (line_end == NULL) {
+        return 400;
+    }
+
+    const char *sp1 = memchr(buf, ' ', line_end - buf);
+    if (sp1 == NULL || sp1 == buf) {
+        return 400;
+    }
+
+    const char *target = sp1 + 1;
+    const char *sp2 = memchr(target, ' ', line_end - target);
+    if (sp2 == NULL || sp2 == target) {
+        return 400;
+    }
+
+    const char *version = sp2 + 1;
+    if (line_end - version != 8 || memcmp(version, "HTTP/", 5) != 0 ||
+        version[5] < '0' || version[5] > '9' || version[6] != '.' ||
+        version[7] < '0' || version[7] > '9') {
+        return 400;
+    }
+    if (version[5] != '1') {
+        return 505;
+    }
+
+    if (copy_part(req->method, sizeof req->method, buf, sp1) < 0) {
+        return 501;
+    }
+    if (copy_part(req->target, sizeof req->target, target, sp2) < 0) {
+        return 414;
+    }
+
+    copy_part(req->version, sizeof req->version, version, line_end);
+
+    return 0;
+}
+
 ssize_t read_request(int fd, char *buf, size_t cap) {
+    if (cap == 0)
+        return -1;
     size_t total = 0;
 
     while (total < cap - 1) {
-        if (cap == 0) return -1;
         ssize_t n = recv(fd, buf + total, cap - 1 - total, 0);
 
         if (n < 0) {
@@ -28,8 +85,12 @@ ssize_t read_request(int fd, char *buf, size_t cap) {
         buf[total] = '\0';
         printf("  recv() got %zd bytes (total %zu)\n", n, total);
 
-        if (strstr(buf, "\r\n\r\n") != NULL) {
-            return total;
+        char *end = strstr(buf, "\r\n\r\n");
+        if (end != NULL) {
+            size_t header_len = (end - buf) + 4;
+            printf(" headers: %zu bytes, extra bytes already read: %zu\n",
+                   header_len, total - header_len);
+            return header_len;
         }
     }
     return -1;
@@ -47,6 +108,42 @@ int send_all(int fd, const char *buf, size_t len) {
         sent += n;
     }
     return 0;
+}
+
+const char *status_text(int code) {
+    switch (code) {
+    case 200:
+        return "200 OK";
+    case 400:
+        return "400 Bad Request";
+    case 414:
+        return "414 URI Too Long";
+    case 431:
+        return "431 Request Header Fields Too Large";
+    case 501:
+        return "501 Not Implemented";
+    case 505:
+        return "505 HTTP Version Not Supported";
+    default:
+        return "500 Internal Server Error";
+    }
+}
+
+int send_response(int fd, int code, const char *body) {
+    char response[4098];
+    int len = snprintf(response, sizeof response,
+                       "HTTP/1.1 %s\r\n"
+                       "Content-Type: text/plain\r\n"
+                       "Content-Length: %zu\r\n"
+                       "Connection: close\r\n"
+                       "\r\n"
+                       "%s",
+                       status_text(code), strlen(body), body);
+
+    if (len < 0 || (size_t)len >= sizeof response) {
+        return -1;
+    }
+    return send_all(fd, response, len);
 }
 
 int main(void) {
@@ -99,34 +196,28 @@ int main(void) {
         char request[MAX_REQUEST];
         ssize_t n = read_request(client_fd, request, sizeof request);
 
-        if (n == 0) {
-            close(client_fd);
-            continue;
-        }
         if (n < 0) {
-            const char *too_big =
-                "HTTP/1.1 431 Request Header Fields Too Large\r\n"
-                "Content-Length: 0\r\n"
-                "Connection: close\r\n"
-                "\r\n";
-            send_all(client_fd, too_big, strlen(too_big));
+            send_response(client_fd, 431, "Request headers too large\n");
             close(client_fd);
             continue;
         }
 
-        printf("----- request (%zd bytes) -----\n%s", n, request);
+        struct request req;
+        int status = parse_request_line(request, &req);
+        if (status != 0) {
+            printf(" bad request line -> %s\n", status_text(status));
+            send_response(client_fd, status,
+                          "Your request line was not valid HTTP/1.x\n");
+            close(client_fd);
+            continue;
+        }
 
-        const char *body = "Hello from my C server!\n";
-        char response[1024];
-        int len = snprintf(response, sizeof response,
-                           "HTTP/1.1 200 OK\r\n"
-                           "Content-Type: text/plain\r\n"
-                           "Content-Length: %zu\r\n"
-                           "Connection: close\r\n"
-                           "\r\n"
-                           "%s",
-                           strlen(body), body);
-        send_all(client_fd, response, len);
+        printf("%s %s %s\n", req.method, req.target, req.version);
+
+        char body[2200];
+        snprintf(body, sizeof body, "You asked for: %s %s (%s)\n", req.method,
+                 req.target, req.version);
+        send_response(client_fd, 200, body);
         close(client_fd);
     }
 }
