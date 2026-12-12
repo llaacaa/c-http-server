@@ -183,6 +183,8 @@ const char *status_text(int code) {
         return "404 Not Found";
     case 405:
         return "405 Method Not Allowed";
+    case 301:
+        return "301 Moved Permanently";
     default:
         return "500 Internal Server Error";
     }
@@ -310,7 +312,24 @@ int main(void) {
         int is_get = strcmp(req.method, "GET") == 0;
         int is_head = strcmp(req.method, "HEAD") == 0;
 
-        const struct route *route = find_route(path);
+        const int trailing_slash =
+            strlen(path) > 1 && path[strlen(path) - 1] == '/';
+
+        char correct_path[2048];
+        int status_code = 200;
+        char extra_headers[2060] = {0};
+
+        if (trailing_slash) {
+            // 301 Moved Permanently case
+            copy_part(correct_path, sizeof correct_path, path,
+                      path + strlen(path) - 1);
+            status_code = 301;
+            snprintf(extra_headers, sizeof extra_headers, "Location: %s\r\n",
+                     correct_path);
+        }
+
+        const struct route *route =
+            find_route(trailing_slash ? correct_path : path);
         if (route == NULL) {
             printf("  -> 404 Not Found\n");
             send_full_response(client_fd, 404, "text/html; charset=utf-8", "",
@@ -328,9 +347,9 @@ int main(void) {
             continue;
         }
 
-        printf("  -> 200 OK\n");
-        send_full_response(client_fd, 200, route->content_type, "", route->body,
-                           is_get);
+        printf("  -> %s\n", status_text(status_code));
+        send_full_response(client_fd, status_code, route->content_type,
+                           extra_headers, route->body, is_get);
         close(client_fd);
     }
 }
