@@ -14,6 +14,61 @@ struct request {
     char version[16];
 };
 
+struct route {
+    const char *path;
+    const char *content_type;
+    const char *body;
+};
+
+const struct route routes[] = {
+    {"/", "text/html; charset=utf-8",
+     "<!DOCTYPE html>\n"
+     "<html><head><meta charset=\"utf-8\"><title>Home</title></head>\n"
+     "<body><h1>Hello from C</h1>\n"
+     "<p>This page was sent by a server I wrote with raw sockets.</p>\n"
+     "<p><a href=\"/about\">About</a> | <a href=\"/hello\">Plain text</a> "
+     "| "
+     "<a href=\"/nope\">A broken link</a></p>\n"
+     "</body></html>\n"},
+    {"/about", "text/html; charset=utf-8",
+     "<!DOCTYPE html>\n"
+     "<html><head><meta charset=\"utf-8\"><title>About</title></head>\n"
+     "<body><h1>About</h1>\n"
+     "<p>No framework here: socket, bind, listen, accept, recv, send.</p>\n"
+     "<p><a href=\"/\">Home</a></p>\n"
+     "</body></html>\n"},
+    {"/hello", "text/plain; charset=utf-8", "Hello from my C server!\n"},
+};
+
+const char *NOT_FOUND_PAGE =
+    "<!DOCTYPE html>\n"
+    "<html><head><meta charset=\"utf-8\"><title>Not Found</title></head>\n"
+    "<body><h1>404 Not Found</h1>\n"
+    "<p>There is no page at that path. <a href=\"/\">Go home</a></p>\n"
+    "</body></html>\n";
+
+#define NUM_ROUTES (sizeof routes / sizeof routes[0])
+
+const struct route *find_route(const char *path) {
+    for (size_t i = 0; i < NUM_ROUTES; i++) {
+        if (strcmp(routes[i].path, path) == 0) {
+            return &routes[i];
+        }
+    }
+    return NULL;
+}
+
+int is_known_method(const char *method) {
+    const char *known[] = {"GET",     "HEAD",    "POST",  "PUT",  "DELETE",
+                           "CONNECT", "OPTIONS", "TRACE", "PATCH"};
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++) {
+        if (strcmp(method, known[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int copy_part(char *dst, size_t dst_size, const char *start, const char *end) {
     size_t len = end - start;
     if (len >= dst_size) {
@@ -124,26 +179,39 @@ const char *status_text(int code) {
         return "501 Not Implemented";
     case 505:
         return "505 HTTP Version Not Supported";
+    case 404:
+        return "404 Not Found";
+    case 405:
+        return "405 Method Not Allowed";
     default:
         return "500 Internal Server Error";
     }
 }
 
-int send_response(int fd, int code, const char *body) {
+int send_full_response(int fd, int code, const char *content_type,
+                       const char *extra_headers, const char *body,
+                       int include_body) {
     char response[4096];
     int len = snprintf(response, sizeof response,
                        "HTTP/1.1 %s\r\n"
-                       "Content-Type: text/plain\r\n"
+                       "Content-Type: %s\r\n"
                        "Content-Length: %zu\r\n"
+                       "%s"
                        "Connection: close\r\n"
                        "\r\n"
                        "%s",
-                       status_text(code), strlen(body), body);
+                       status_text(code), content_type, strlen(body),
+                       extra_headers, include_body ? body : "");
 
     if (len < 0 || (size_t)len >= sizeof response) {
         return -1;
     }
     return send_all(fd, response, len);
+}
+
+int send_response(int fd, int code, const char *body) {
+    return send_full_response(fd, code, "text/plain; charset=utf-8", "", body,
+                              1);
 }
 
 int main(void) {
@@ -230,14 +298,39 @@ int main(void) {
             // Doesn't have query parameters
             snprintf(path, sizeof(path), "%s", req.target);
         }
-        
+
         printf("path: %s query: %s\n", path, query);
 
+        if (!is_known_method(req.method)) {
+            send_response(client_fd, 501, "Unknown method\n");
+            close(client_fd);
+            continue;
+        }
 
-        char body[2200];
-        snprintf(body, sizeof body, "You asked for: %s %s (%s)\n", req.method,
-                 req.target, req.version);
-        send_response(client_fd, 200, body);
+        int is_get = strcmp(req.method, "GET") == 0;
+        int is_head = strcmp(req.method, "HEAD") == 0;
+
+        const struct route *route = find_route(path);
+        if (route == NULL) {
+            printf("  -> 404 Not Found\n");
+            send_full_response(client_fd, 404, "text/html; charset=utf-8", "",
+                               NOT_FOUND_PAGE, !is_head);
+            close(client_fd);
+            continue;
+        }
+
+        if (!is_get && !is_head) {
+            printf("  -> 405 Method Not Allowed\n");
+            send_full_response(client_fd, 405, "text/plain; charset=utf-8",
+                               "Allow: GET, HEAD\r\n", "Method not allowed\n",
+                               1);
+            close(client_fd);
+            continue;
+        }
+
+        printf("  -> 200 OK\n");
+        send_full_response(client_fd, 200, route->content_type, "", route->body,
+                           is_get);
         close(client_fd);
     }
 }
