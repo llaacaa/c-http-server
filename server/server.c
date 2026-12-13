@@ -423,12 +423,29 @@ int main(void) {
             }
 
             int file_fd = open_public_file(file_path);
+            int retry_successful = 0;
+            char retry_file_path[2060];
             if (file_fd < 0) {
-                printf(" -> %s\n", status_text(404));
-                send_full_response(client_fd, 404, "text/html; charset=utf-8",
-                                   "", NOT_FOUND_PAGE, !is_head);
-                close(client_fd);
-                continue;
+                // Retry for file_path with .html
+                const char *dot = strchr(file_path, '.');
+                if (dot == NULL) {
+                    snprintf(retry_file_path, sizeof retry_file_path, "%s.html",
+                             file_path);
+                    file_fd = open_public_file(retry_file_path);
+                    if (file_fd >= 0) {
+                        // There is a file in this path
+                        retry_successful = 1;
+                        file_path = retry_file_path;
+                    }
+                }
+                if (!retry_successful) {
+                    printf(" -> %s\n", status_text(404));
+                    send_full_response(client_fd, 404,
+                                       "text/html; charset=utf-8", "",
+                                       NOT_FOUND_PAGE, !is_head);
+                    close(client_fd);
+                    continue;
+                }
             }
 
             if (!is_get && !is_head) {
