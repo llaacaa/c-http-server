@@ -1,12 +1,15 @@
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #define PORT 8080
 #define MAX_REQUEST 8192
+#define PUBLIC_DIR "public"
 
 struct request {
     char method[16];
@@ -21,22 +24,6 @@ struct route {
 };
 
 const struct route routes[] = {
-    {"/", "text/html; charset=utf-8",
-     "<!DOCTYPE html>\n"
-     "<html><head><meta charset=\"utf-8\"><title>Home</title></head>\n"
-     "<body><h1>Hello from C</h1>\n"
-     "<p>This page was sent by a server I wrote with raw sockets.</p>\n"
-     "<p><a href=\"/about\">About</a> | <a href=\"/hello\">Plain text</a> "
-     "| "
-     "<a href=\"/nope\">A broken link</a></p>\n"
-     "</body></html>\n"},
-    {"/about", "text/html; charset=utf-8",
-     "<!DOCTYPE html>\n"
-     "<html><head><meta charset=\"utf-8\"><title>About</title></head>\n"
-     "<body><h1>About</h1>\n"
-     "<p>No framework here: socket, bind, listen, accept, recv, send.</p>\n"
-     "<p><a href=\"/\">Home</a></p>\n"
-     "</body></html>\n"},
     {"/hello", "text/plain; charset=utf-8", "Hello from my C server!\n"},
 };
 
@@ -67,6 +54,39 @@ int is_known_method(const char *method) {
         }
     }
     return 0;
+}
+
+struct mime_type {
+    const char *extenstion;
+    const char *content_type;
+};
+
+const struct mime_type mime_types[] = {
+    {".html", "text/html; charset=utf-8"},
+    {".css", "text/css; charset=utf-8"},
+    {".js", "text/javascript; charset=utf-8"},
+    {".txt", "text/plain; charset=utf-8"},
+    {".json", "application/json"},
+    {".png", "image/png"},
+    {".jpg", "image/jpeg"},
+    {".jpeg", "image/jpeg"},
+    {".svg", "image/svg+xml"},
+    {".ico", "image/vnd.microsoft.icon"},
+};
+
+#define NUM_MIME_TYPE (sizeof mime_types / sizeof mime_types[0])
+
+const char *content_type_for(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (dot != NULL) {
+        for (size_t i = 0; i < NUM_MIME_TYPE; i++) {
+            if (strcmp(dot, mime_types[i].extenstion) == 0) {
+                return mime_types[i].content_type;
+            }
+        }
+    }
+
+    return "application/octet-steam";
 }
 
 int copy_part(char *dst, size_t dst_size, const char *start, const char *end) {
@@ -169,8 +189,16 @@ const char *status_text(int code) {
     switch (code) {
     case 200:
         return "200 OK";
+    case 301:
+        return "301 Moved Permanently";
     case 400:
         return "400 Bad Request";
+    case 403:
+        return "403 Forbidden";
+    case 404:
+        return "404 Not Found";
+    case 405:
+        return "405 Method Not Allowed";
     case 414:
         return "414 URI Too Long";
     case 431:
@@ -179,12 +207,6 @@ const char *status_text(int code) {
         return "501 Not Implemented";
     case 505:
         return "505 HTTP Version Not Supported";
-    case 404:
-        return "404 Not Found";
-    case 405:
-        return "405 Method Not Allowed";
-    case 301:
-        return "301 Moved Permanently";
     default:
         return "500 Internal Server Error";
     }
@@ -214,6 +236,63 @@ int send_full_response(int fd, int code, const char *content_type,
 int send_response(int fd, int code, const char *body) {
     return send_full_response(fd, code, "text/plain; charset=utf-8", "", body,
                               1);
+}
+
+int open_public_file(const char *url_path) {
+    char disk_path[4096];
+    int len =
+        snprintf(disk_path, sizeof disk_path, "%s%s", PUBLIC_DIR, url_path);
+    if (len < 0 || (size_t)len >= sizeof disk_path) {
+        return -1;
+    }
+
+    int fd = open(disk_path, O_RDONLY);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct stat info;
+    if (fstat(fd, &info) < 0 || !S_ISREG(info.st_mode)) {
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+int send_file(int client_fd, int file_fd, const char *content_type,
+              int include_body) {
+    struct stat info;
+    if (fstat(file_fd, &info) < 0) {
+        return -1;
+    }
+
+    char headers[512];
+    int len = snprintf(headers, sizeof headers,
+                       "HTTP/1.1 200 OK\r\n"
+                       "Content-Type: %s\r\n"
+                       "Content-Length: %lld\r\n"
+                       "Conncetion: close\r\n"
+                       "\r\n",
+                       content_type, (long long)info.st_size);
+    if (len < 0 || (size_t)len >= sizeof headers) {
+        return -1;
+    }
+    if (send_all(client_fd, headers, len) < 0) {
+        return -1;
+    }
+    if (!include_body) {
+        return 0;
+    }
+
+    char chunk[4096];
+    ssize_t got;
+    while ((got = read(file_fd, chunk, sizeof chunk)) > 0) {
+        if (send_all(client_fd, chunk, got) < 0) {
+            return -1;
+        }
+    }
+    return got < 0 ? -1 : 0;
 }
 
 int main(void) {
@@ -331,9 +410,40 @@ int main(void) {
         const struct route *route =
             find_route(trailing_slash ? correct_path : path);
         if (route == NULL) {
-            printf("  -> 404 Not Found\n");
-            send_full_response(client_fd, 404, "text/html; charset=utf-8", "",
-                               NOT_FOUND_PAGE, !is_head);
+            // No route: look for a file in PUBLIC_DIR instead
+            const char *file_path =
+                strcmp(path, "/") == 0 ? "/index.html" : path;
+
+            if (strstr(file_path, "..") != NULL) {
+                printf(" -> %s\n", status_text(403));
+                send_full_response(client_fd, 403, "text/plain; charset=utf-8",
+                                   "", "Forbidden\n", !is_head);
+                close(client_fd);
+                continue;
+            }
+
+            int file_fd = open_public_file(file_path);
+            if (file_fd < 0) {
+                printf(" -> %s\n", status_text(404));
+                send_full_response(client_fd, 404, "text/html; charset=utf-8",
+                                   "", NOT_FOUND_PAGE, !is_head);
+                close(client_fd);
+                continue;
+            }
+
+            if (!is_get && !is_head) {
+                printf("  -> %sn", status_text(405));
+                send_full_response(client_fd, 405, "text/plain; charset=utf-8",
+                                   "Allow: GET, HEAD\r\n",
+                                   "Method not allowed\n", 1);
+                close(file_fd);
+                close(client_fd);
+                continue;
+            }
+
+            printf("  -> 200 OK (file %s%s)\n", PUBLIC_DIR, file_path);
+            send_file(client_fd, file_fd, content_type_for(file_path), is_get);
+            close(file_fd);
             close(client_fd);
             continue;
         }
