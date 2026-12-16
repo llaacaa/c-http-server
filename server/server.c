@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -10,11 +11,20 @@
 #define PORT 8080
 #define MAX_REQUEST 8192
 #define PUBLIC_DIR "public"
+#define MAX_HEADERS 32
+#define MAX_BODY 1024
+
+struct header {
+    char name[64];
+    char value[1024];
+};
 
 struct request {
     char method[16];
     char target[2048];
     char version[16];
+    struct header headers[MAX_HEADERS];
+    size_t header_count;
 };
 
 struct route {
@@ -139,7 +149,7 @@ int parse_request_line(const char *buf, struct request *req) {
     return 0;
 }
 
-ssize_t read_request(int fd, char *buf, size_t cap) {
+ssize_t read_request(int fd, char *buf, size_t cap, size_t *total_out) {
     if (cap == 0)
         return -1;
     size_t total = 0;
@@ -165,10 +175,113 @@ ssize_t read_request(int fd, char *buf, size_t cap) {
             size_t header_len = (end - buf) + 4;
             printf(" headers: %zu bytes, extra bytes already read: %zu\n",
                    header_len, total - header_len);
+            *total_out = total;
             return header_len;
         }
     }
     return -1;
+}
+
+int read_body(int fd, const char *buf, size_t header_len, size_t total,
+              char *body, size_t length) {
+    size_t have = total - header_len;
+    if (have > length) {
+        have = length;
+    }
+    memcpy(body, buf + header_len, have);
+
+    while (have < length) {
+        ssize_t n = recv(fd, body + have, length - have, 0);
+        if (n <= 0) {
+            return -1;
+        }
+        have += n;
+    }
+    return 0;
+}
+
+const char *get_header(const struct request *req, const char *name) {
+    for (size_t i = 0; i < req->header_count; i++) {
+        if (strcasecmp(req->headers[i].name, name) == 0) {
+            return req->headers[i].value;
+        }
+    }
+    return NULL;
+}
+
+size_t count_headers(const struct request *req, const char *name) {
+    size_t count = 0;
+    for (size_t i = 0; i < req->header_count; i++) {
+        if (strcasecmp(req->headers[i].name, name) == 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
+int parse_content_length(const char *text, size_t *out) {
+    if (*text == '\0') {
+        return -1;
+    }
+    size_t value = 0;
+    for (const char *p = text; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') {
+            return -1;
+        }
+        if (value <= MAX_BODY) {
+            value = value * 10 + (*p - '0');
+        }
+    }
+    *out = value;
+    return 0;
+}
+
+int parse_headers(const char *buf, struct request *req) {
+    req->header_count = 0;
+    const char *line = strstr(buf, "\r\n") + 2;
+
+    for (;;) {
+        const char *line_end = strstr(line, "\r\n");
+        if (line_end == NULL) {
+            return 400;
+        }
+        if (line_end == line) {
+            return 0;
+        }
+        if (req->header_count == MAX_HEADERS) {
+            return 431;
+        }
+
+        const char *colon = memchr(line, ':', line_end - line);
+        if (colon == NULL || colon == line) {
+            return 400;
+        }
+
+        if (memchr(line, ' ', colon - line) != NULL ||
+            memchr(line, '\t', colon - line) != NULL) {
+            return 400;
+        }
+
+        const char *value = colon + 1;
+        const char *value_end = line_end;
+
+        while (value < value_end && (*value == ' ' || *value == '\t')) {
+            value++;
+        }
+        while (value_end > value &&
+               (*(value_end - 1) == ' ' || *(value_end - 1) == '\t')) {
+            value_end--;
+        }
+
+        struct header *h = &req->headers[req->header_count];
+        if (copy_part(h->name, sizeof h->name, line, colon) < 0 ||
+            copy_part(h->value, sizeof h->value, value, value_end) < 0) {
+            return 431;
+        }
+
+        req->header_count++;
+        line = line_end + 2;
+    }
 }
 
 int send_all(int fd, const char *buf, size_t len) {
@@ -199,6 +312,8 @@ const char *status_text(int code) {
         return "404 Not Found";
     case 405:
         return "405 Method Not Allowed";
+    case 413:
+        return "413 Content Too Large";
     case 414:
         return "414 URI Too Long";
     case 431:
@@ -343,7 +458,8 @@ int main(void) {
                    sizeof timeout);
 
         char request[MAX_REQUEST];
-        ssize_t n = read_request(client_fd, request, sizeof request);
+        size_t total = 0;
+        ssize_t n = read_request(client_fd, request, sizeof request, &total);
 
         if (n == 0) {
             close(client_fd);
@@ -366,6 +482,52 @@ int main(void) {
         }
 
         printf("%s %s %s\n", req.method, req.target, req.version);
+
+        status = parse_headers(request, &req);
+        if (status != 0) {
+            printf(" -> %s (headers)\n", status_text(status));
+            send_response(client_fd, status, "Invalid header fields\n");
+            close(client_fd);
+            continue;
+        }
+        for (size_t i = 0; i < req.header_count; i++) {
+            printf(" [%s] = [%s]\n", req.headers[i].name, req.headers[i].value);
+        }
+
+        size_t host_count = count_headers(&req, "Host");
+        if (host_count > 1 ||
+            (host_count == 0 && strcmp(req.version, "HTTP/1.0") != 0)) {
+            printf(" -> 400 (Host)\n");
+            send_response(client_fd, 400, "Missing or duplicate Host header\n");
+            close(client_fd);
+            continue;
+        }
+
+        if (count_headers(&req, "Transfer-Encoding") > 0) {
+            printf(" -> 501 (Transfer-Encoding)\n");
+            send_response(client_fd, 501,
+                          "Transfer-Encoding is not supported\n");
+            close(client_fd);
+            continue;
+        }
+
+        size_t content_length = 0;
+        size_t length_count = count_headers(&req, "Content-Length");
+        if (length_count > 1 ||
+            (length_count == 1 &&
+             parse_content_length(get_header(&req, "Content-Length"),
+                                  &content_length) < 0)) {
+            printf(" -> 400 (Content-Length)\n");
+            send_response(client_fd, 400, "Invalid Content-Length\n");
+            close(client_fd);
+            continue;
+        }
+        if (content_length > MAX_BODY) {
+            printf(" -> 413\n");
+            send_response(client_fd, 413, "Body too large\n");
+            close(client_fd);
+            continue;
+        }
 
         char path[2048];
 
@@ -390,6 +552,34 @@ int main(void) {
 
         int is_get = strcmp(req.method, "GET") == 0;
         int is_head = strcmp(req.method, "HEAD") == 0;
+
+        if (strcmp(path, "/echo") == 0) {
+            if (strcmp(req.method, "POST") != 0) {
+                printf("  -> 405 Method Not Allowed\n");
+                send_full_response(client_fd, 405, "text/plain; charset=utf-8",
+                                   "Allow: POST\r\n", "Method not allowed\n",
+                                   !is_head);
+                close(client_fd);
+                continue;
+            }
+
+            char body[MAX_BODY + 1];
+            if (read_body(client_fd, request, n, total, body, content_length) <
+                0) {
+                printf("  -> body never arrived, closing\n");
+                close(client_fd);
+                continue;
+            }
+            body[content_length] = '\0';
+
+            char reply[MAX_BODY + 100];
+            snprintf(reply, sizeof reply, "You sent %zu bytes:\n%s\n",
+                     content_length, body);
+            printf("  -> 200 OK (echo)\n");
+            send_response(client_fd, 200, reply);
+            close(client_fd);
+            continue;
+        }
 
         const int trailing_slash =
             strlen(path) > 1 && path[strlen(path) - 1] == '/';
@@ -449,7 +639,7 @@ int main(void) {
             }
 
             if (!is_get && !is_head) {
-                printf("  -> %sn", status_text(405));
+                printf("  -> %s\n", status_text(405));
                 send_full_response(client_fd, 405, "text/plain; charset=utf-8",
                                    "Allow: GET, HEAD\r\n",
                                    "Method not allowed\n", 1);
