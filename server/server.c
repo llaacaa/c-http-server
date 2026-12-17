@@ -453,10 +453,35 @@ int form_decode(const char *src, char *dst, size_t dst_size) {
     return 0;
 }
 
+int list_contains(const char *list, const char *option) {
+    size_t option_len = strlen(option);
+    const char *p = list;
+
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == ',') {
+            p++;
+        }
+        if (*p == '\0') {
+            return 0;
+        }
+
+        const char *start = p;
+        while (*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') {
+            p++;
+        }
+        if ((size_t)(p - start) == option_len &&
+            strncasecmp(start, option, option_len) == 0) {
+            return 1;
+        }
+    }
+}
+
 int wants_keep_alive(const struct request *req) {
-    const char *connection = get_header(req, "Connection");
-    if (connection != NULL && strcasecmp(connection, "close") == 0) {
-        return 0;
+    for (size_t i = 0; i < req->header_count; i++) {
+        if (strcasecmp(req->headers[i].name, "Connection") == 0 &&
+            list_contains(req->headers[i].value, "close")) {
+            return 0;
+        }
     }
     return strcmp(req->version, "HTTP/1.0") != 0;
 }
