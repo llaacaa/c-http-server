@@ -410,6 +410,43 @@ int send_file(int client_fd, int file_fd, const char *content_type,
     return got < 0 ? -1 : 0;
 }
 
+int hex_value(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+int form_decode(const char *src, char *dst, size_t dst_size) {
+    size_t out = 0;
+    for (size_t i = 0; src[i] != '\0'; i++) {
+        if (out + 1 >= dst_size) {
+            return -1;
+        }
+        if (src[i] == '+') {
+            dst[out++] = ' ';
+        } else if (src[i] == '%') {
+            int high = hex_value(src[i + 1]);
+            int low = high < 0 ? -1 : hex_value(src[i + 2]);
+            if (low < 0) {
+                return -1;
+            }
+            dst[out++] = (char)(high * 16 + low);
+            i += 2;
+        } else {
+            dst[out++] = src[i];
+        }
+    }
+    dst[out] = '\0';
+    return 0;
+}
+
 int main(void) {
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) {
@@ -572,9 +609,17 @@ int main(void) {
             }
             body[content_length] = '\0';
 
-            char reply[MAX_BODY + 100];
-            snprintf(reply, sizeof reply, "You sent %zu bytes:\n%s\n",
-                     content_length, body);
+            char decoded[MAX_BODY + 1];
+            if (form_decode(body, decoded, sizeof decoded) < 0) {
+                send_response(client_fd, 400, "Bad %-escape in body\n");
+                close(client_fd);
+                continue;
+            }
+            char reply[2 * MAX_BODY + 100];
+            snprintf(reply, sizeof reply,
+                     "You sent %zu bytes:\n%s\nDecoded:\n%s\n", content_length,
+                     body, decoded);
+
             printf("  -> 200 OK (echo)\n");
             send_response(client_fd, 200, reply);
             close(client_fd);
