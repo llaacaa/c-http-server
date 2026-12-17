@@ -1,4 +1,5 @@
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #define PUBLIC_DIR "public"
 #define MAX_HEADERS 32
 #define MAX_BODY 1024
+#define IDLE_SECONDS 5
 
 struct header {
     char name[64];
@@ -149,37 +151,39 @@ int parse_request_line(const char *buf, struct request *req) {
     return 0;
 }
 
-ssize_t read_request(int fd, char *buf, size_t cap, size_t *total_out) {
-    if (cap == 0)
-        return -1;
-    size_t total = 0;
+ssize_t read_request(int fd, char *buf, size_t cap, size_t *total) {
+    buf[*total] = '\0';
 
-    while (total < cap - 1) {
-        ssize_t n = recv(fd, buf + total, cap - 1 - total, 0);
-
-        if (n < 0) {
-            perror("recv");
-            return 0;
-        }
-        if (n == 0) {
-            printf("client hung up\n");
-            return 0;
-        }
-
-        total += n;
-        buf[total] = '\0';
-        printf("  recv() got %zd bytes (total %zu)\n", n, total);
-
+    for (;;) {
         char *end = strstr(buf, "\r\n\r\n");
         if (end != NULL) {
             size_t header_len = (end - buf) + 4;
             printf(" headers: %zu bytes, extra bytes already read: %zu\n",
-                   header_len, total - header_len);
-            *total_out = total;
+                   header_len, *total - header_len);
             return header_len;
         }
+        if (*total >= cap - 1) {
+            return -1;
+        }
+
+        ssize_t n = recv(fd, buf + *total, cap - 1 - *total, 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                printf("  idle for %d seconds\n", IDLE_SECONDS);
+            } else {
+                perror("recv");
+            }
+            return 0;
+        }
+        if (n == 0) {
+            printf("  client hung up\n");
+            return 0;
+        }
+
+        *total += n;
+        buf[*total] = '\0';
+        printf("  recv() got %zd bytes (total %zu)\n", n, *total);
     }
-    return -1;
 }
 
 int read_body(int fd, const char *buf, size_t header_len, size_t total,
@@ -329,18 +333,19 @@ const char *status_text(int code) {
 
 int send_full_response(int fd, int code, const char *content_type,
                        const char *extra_headers, const char *body,
-                       int include_body) {
+                       int include_body, int keep) {
     char response[4096];
-    int len = snprintf(response, sizeof response,
-                       "HTTP/1.1 %s\r\n"
-                       "Content-Type: %s\r\n"
-                       "Content-Length: %zu\r\n"
-                       "%s"
-                       "Connection: close\r\n"
-                       "\r\n"
-                       "%s",
-                       status_text(code), content_type, strlen(body),
-                       extra_headers, include_body ? body : "");
+    int len =
+        snprintf(response, sizeof response,
+                 "HTTP/1.1 %s\r\n"
+                 "Content-Type: %s\r\n"
+                 "Content-Length: %zu\r\n"
+                 "%s"
+                 "%s"
+                 "\r\n"
+                 "%s",
+                 status_text(code), content_type, strlen(body), extra_headers,
+                 keep ? "" : "Connection: close\r\n", include_body ? body : "");
 
     if (len < 0 || (size_t)len >= sizeof response) {
         return -1;
@@ -350,7 +355,7 @@ int send_full_response(int fd, int code, const char *content_type,
 
 int send_response(int fd, int code, const char *body) {
     return send_full_response(fd, code, "text/plain; charset=utf-8", "", body,
-                              1);
+                              1, 0);
 }
 
 int open_public_file(const char *url_path) {
@@ -376,7 +381,7 @@ int open_public_file(const char *url_path) {
 }
 
 int send_file(int client_fd, int file_fd, const char *content_type,
-              int include_body) {
+              int include_body, int keep) {
     struct stat info;
     if (fstat(file_fd, &info) < 0) {
         return -1;
@@ -387,9 +392,10 @@ int send_file(int client_fd, int file_fd, const char *content_type,
                        "HTTP/1.1 200 OK\r\n"
                        "Content-Type: %s\r\n"
                        "Content-Length: %lld\r\n"
-                       "Conncetion: close\r\n"
+                       "%s"
                        "\r\n",
-                       content_type, (long long)info.st_size);
+                       content_type, (long long)info.st_size,
+                       keep ? "" : "Connection: close\r\n");
     if (len < 0 || (size_t)len >= sizeof headers) {
         return -1;
     }
@@ -447,6 +453,223 @@ int form_decode(const char *src, char *dst, size_t dst_size) {
     return 0;
 }
 
+int wants_keep_alive(const struct request *req) {
+    const char *connection = get_header(req, "Connection");
+    if (connection != NULL && strcasecmp(connection, "close") == 0) {
+        return 0;
+    }
+    return strcmp(req->version, "HTTP/1.0") != 0;
+}
+
+int handle_request(int client_fd, char *request, size_t *total) {
+    ssize_t n = read_request(client_fd, request, MAX_REQUEST, total);
+
+    if (n == 0) {
+        return 0;
+    }
+    if (n < 0) {
+        send_response(client_fd, 431, "Request headers too large\n");
+        return 0;
+    }
+
+    struct request req;
+    int status = parse_request_line(request, &req);
+    if (status != 0) {
+        printf(" bad request line -> %s\n", status_text(status));
+        send_response(client_fd, status,
+                      "Your request line was not valid HTTP/1.x\n");
+        return 0;
+    }
+
+    printf("%s %s %s\n", req.method, req.target, req.version);
+
+    status = parse_headers(request, &req);
+    if (status != 0) {
+        printf(" -> %s (headers)\n", status_text(status));
+        send_response(client_fd, status, "Invalid header fields\n");
+        return 0;
+    }
+    for (size_t i = 0; i < req.header_count; i++) {
+        printf(" [%s] = [%s]\n", req.headers[i].name, req.headers[i].value);
+    }
+
+    size_t host_count = count_headers(&req, "Host");
+    if (host_count > 1 ||
+        (host_count == 0 && strcmp(req.version, "HTTP/1.0") != 0)) {
+        printf(" -> 400 (Host)\n");
+        send_response(client_fd, 400, "Missing or duplicate Host header\n");
+        return 0;
+    }
+
+    if (count_headers(&req, "Transfer-Encoding") > 0) {
+        printf(" -> 501 (Transfer-Encoding)\n");
+        send_response(client_fd, 501, "Transfer-Encoding is not supported\n");
+        return 0;
+    }
+
+    size_t content_length = 0;
+    size_t length_count = count_headers(&req, "Content-Length");
+    if (length_count > 1 ||
+        (length_count == 1 &&
+         parse_content_length(get_header(&req, "Content-Length"),
+                              &content_length) < 0)) {
+        printf(" -> 400 (Content-Length)\n");
+        send_response(client_fd, 400, "Invalid Content-Length\n");
+        return 0;
+    }
+    if (content_length > MAX_BODY) {
+        printf(" -> 413\n");
+        send_response(client_fd, 413, "Body too large\n");
+        return 0;
+    }
+
+    char path[2048];
+
+    const char *question_mark = strchr(req.target, '?');
+    const char *query = "";
+    if (question_mark != NULL) {
+        // Has a '?'
+        copy_part(path, sizeof path, req.target, question_mark);
+        query = question_mark + 1;
+    } else {
+        // Doesn't have query parameters
+        snprintf(path, sizeof(path), "%s", req.target);
+    }
+
+    printf("path: %s query: %s\n", path, query);
+
+    if (!is_known_method(req.method)) {
+        send_response(client_fd, 501, "Unknown method\n");
+        return 0;
+    }
+
+    int is_get = strcmp(req.method, "GET") == 0;
+    int is_head = strcmp(req.method, "HEAD") == 0;
+
+    char body[MAX_BODY + 1];
+    if (read_body(client_fd, request, n, *total, body, content_length) < 0) {
+        printf("  -> body never arrived, closing\n");
+        return 0;
+    }
+
+    body[content_length] = '\0';
+
+    size_t used = n + content_length;
+    if (used < *total) {
+        memmove(request, request + used, *total - used);
+        *total -= used;
+    } else {
+        *total = 0;
+    }
+    int keep = wants_keep_alive(&req);
+
+    if (strcmp(path, "/echo") == 0) {
+        if (strcmp(req.method, "POST") != 0) {
+            printf("  -> 405 Method Not Allowed\n");
+            send_full_response(client_fd, 405, "text/plain; charset=utf-8",
+                               "Allow: POST\r\n", "Method not allowed\n",
+                               !is_head, keep);
+            return 0;
+        }
+
+        char decoded[MAX_BODY + 1];
+        if (form_decode(body, decoded, sizeof decoded) < 0) {
+            send_response(client_fd, 400, "Bad %-escape in body\n");
+            return 0;
+        }
+        char reply[2 * MAX_BODY + 100];
+        snprintf(reply, sizeof reply, "You sent %zu bytes:\n%s\nDecoded:\n%s\n",
+                 content_length, body, decoded);
+
+        printf("  -> 200 OK (echo)\n");
+        send_response(client_fd, 200, reply);
+        return 0;
+    }
+
+    const int trailing_slash =
+        strlen(path) > 1 && path[strlen(path) - 1] == '/';
+
+    char correct_path[2048];
+    int status_code = 200;
+    char extra_headers[2060] = {0};
+
+    if (trailing_slash) {
+        // 301 Moved Permanently case
+        copy_part(correct_path, sizeof correct_path, path,
+                  path + strlen(path) - 1);
+        status_code = 301;
+        snprintf(extra_headers, sizeof extra_headers, "Location: %s\r\n",
+                 correct_path);
+    }
+
+    const struct route *route =
+        find_route(trailing_slash ? correct_path : path);
+    if (route == NULL) {
+        // No route: look for a file in PUBLIC_DIR instead
+        const char *file_path = strcmp(path, "/") == 0 ? "/index.html" : path;
+
+        if (strstr(file_path, "..") != NULL) {
+            printf(" -> %s\n", status_text(403));
+            send_full_response(client_fd, 403, "text/plain; charset=utf-8", "",
+                               "Forbidden\n", !is_head, keep);
+            return 0;
+        }
+
+        int file_fd = open_public_file(file_path);
+        int retry_successful = 0;
+        char retry_file_path[2060];
+        if (file_fd < 0) {
+            // Retry for file_path with .html
+            const char *dot = strchr(file_path, '.');
+            if (dot == NULL) {
+                snprintf(retry_file_path, sizeof retry_file_path, "%s.html",
+                         file_path);
+                file_fd = open_public_file(retry_file_path);
+                if (file_fd >= 0) {
+                    // There is a file in this path
+                    retry_successful = 1;
+                    file_path = retry_file_path;
+                }
+            }
+            if (!retry_successful) {
+                printf(" -> %s\n", status_text(404));
+                send_full_response(client_fd, 404, "text/html; charset=utf-8",
+                                   "", NOT_FOUND_PAGE, !is_head, keep);
+                return 0;
+            }
+        }
+
+        if (!is_get && !is_head) {
+            printf("  -> %s\n", status_text(405));
+            send_full_response(client_fd, 405, "text/plain; charset=utf-8",
+                               "Allow: GET, HEAD\r\n", "Method not allowed\n",
+                               1, keep);
+            close(file_fd);
+            return 0;
+        }
+
+        printf("  -> 200 OK (file %s%s)\n", PUBLIC_DIR, file_path);
+        int sent = send_file(client_fd, file_fd, content_type_for(file_path),
+                             is_get, keep);
+        close(file_fd);
+        return sent < 0 ? 0 : keep;
+    }
+
+    if (!is_get && !is_head) {
+        printf("  -> 405 Method Not Allowed\n");
+        send_full_response(client_fd, 405, "text/plain; charset=utf-8",
+                           "Allow: GET, HEAD\r\n", "Method not allowed\n", 1,
+                           keep);
+        return 0;
+    }
+
+    printf("  -> %s\n", status_text(status_code));
+    send_full_response(client_fd, status_code, route->content_type,
+                       extra_headers, route->body, is_get, keep);
+
+    return keep;
+}
+
 int main(void) {
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) {
@@ -490,228 +713,16 @@ int main(void) {
         }
 
         struct timeval timeout = {0};
-        timeout.tv_sec = 5;
+        timeout.tv_sec = IDLE_SECONDS;
         setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                    sizeof timeout);
 
         char request[MAX_REQUEST];
         size_t total = 0;
-        ssize_t n = read_request(client_fd, request, sizeof request, &total);
-
-        if (n == 0) {
-            close(client_fd);
-            continue;
+        printf("-- connection opened\n");
+        while (handle_request(client_fd, request, &total)) {
         }
-        if (n < 0) {
-            send_response(client_fd, 431, "Request headers too large\n");
-            close(client_fd);
-            continue;
-        }
-
-        struct request req;
-        int status = parse_request_line(request, &req);
-        if (status != 0) {
-            printf(" bad request line -> %s\n", status_text(status));
-            send_response(client_fd, status,
-                          "Your request line was not valid HTTP/1.x\n");
-            close(client_fd);
-            continue;
-        }
-
-        printf("%s %s %s\n", req.method, req.target, req.version);
-
-        status = parse_headers(request, &req);
-        if (status != 0) {
-            printf(" -> %s (headers)\n", status_text(status));
-            send_response(client_fd, status, "Invalid header fields\n");
-            close(client_fd);
-            continue;
-        }
-        for (size_t i = 0; i < req.header_count; i++) {
-            printf(" [%s] = [%s]\n", req.headers[i].name, req.headers[i].value);
-        }
-
-        size_t host_count = count_headers(&req, "Host");
-        if (host_count > 1 ||
-            (host_count == 0 && strcmp(req.version, "HTTP/1.0") != 0)) {
-            printf(" -> 400 (Host)\n");
-            send_response(client_fd, 400, "Missing or duplicate Host header\n");
-            close(client_fd);
-            continue;
-        }
-
-        if (count_headers(&req, "Transfer-Encoding") > 0) {
-            printf(" -> 501 (Transfer-Encoding)\n");
-            send_response(client_fd, 501,
-                          "Transfer-Encoding is not supported\n");
-            close(client_fd);
-            continue;
-        }
-
-        size_t content_length = 0;
-        size_t length_count = count_headers(&req, "Content-Length");
-        if (length_count > 1 ||
-            (length_count == 1 &&
-             parse_content_length(get_header(&req, "Content-Length"),
-                                  &content_length) < 0)) {
-            printf(" -> 400 (Content-Length)\n");
-            send_response(client_fd, 400, "Invalid Content-Length\n");
-            close(client_fd);
-            continue;
-        }
-        if (content_length > MAX_BODY) {
-            printf(" -> 413\n");
-            send_response(client_fd, 413, "Body too large\n");
-            close(client_fd);
-            continue;
-        }
-
-        char path[2048];
-
-        const char *question_mark = strchr(req.target, '?');
-        const char *query = "";
-        if (question_mark != NULL) {
-            // Has a '?'
-            copy_part(path, sizeof path, req.target, question_mark);
-            query = question_mark + 1;
-        } else {
-            // Doesn't have query parameters
-            snprintf(path, sizeof(path), "%s", req.target);
-        }
-
-        printf("path: %s query: %s\n", path, query);
-
-        if (!is_known_method(req.method)) {
-            send_response(client_fd, 501, "Unknown method\n");
-            close(client_fd);
-            continue;
-        }
-
-        int is_get = strcmp(req.method, "GET") == 0;
-        int is_head = strcmp(req.method, "HEAD") == 0;
-
-        if (strcmp(path, "/echo") == 0) {
-            if (strcmp(req.method, "POST") != 0) {
-                printf("  -> 405 Method Not Allowed\n");
-                send_full_response(client_fd, 405, "text/plain; charset=utf-8",
-                                   "Allow: POST\r\n", "Method not allowed\n",
-                                   !is_head);
-                close(client_fd);
-                continue;
-            }
-
-            char body[MAX_BODY + 1];
-            if (read_body(client_fd, request, n, total, body, content_length) <
-                0) {
-                printf("  -> body never arrived, closing\n");
-                close(client_fd);
-                continue;
-            }
-            body[content_length] = '\0';
-
-            char decoded[MAX_BODY + 1];
-            if (form_decode(body, decoded, sizeof decoded) < 0) {
-                send_response(client_fd, 400, "Bad %-escape in body\n");
-                close(client_fd);
-                continue;
-            }
-            char reply[2 * MAX_BODY + 100];
-            snprintf(reply, sizeof reply,
-                     "You sent %zu bytes:\n%s\nDecoded:\n%s\n", content_length,
-                     body, decoded);
-
-            printf("  -> 200 OK (echo)\n");
-            send_response(client_fd, 200, reply);
-            close(client_fd);
-            continue;
-        }
-
-        const int trailing_slash =
-            strlen(path) > 1 && path[strlen(path) - 1] == '/';
-
-        char correct_path[2048];
-        int status_code = 200;
-        char extra_headers[2060] = {0};
-
-        if (trailing_slash) {
-            // 301 Moved Permanently case
-            copy_part(correct_path, sizeof correct_path, path,
-                      path + strlen(path) - 1);
-            status_code = 301;
-            snprintf(extra_headers, sizeof extra_headers, "Location: %s\r\n",
-                     correct_path);
-        }
-
-        const struct route *route =
-            find_route(trailing_slash ? correct_path : path);
-        if (route == NULL) {
-            // No route: look for a file in PUBLIC_DIR instead
-            const char *file_path =
-                strcmp(path, "/") == 0 ? "/index.html" : path;
-
-            if (strstr(file_path, "..") != NULL) {
-                printf(" -> %s\n", status_text(403));
-                send_full_response(client_fd, 403, "text/plain; charset=utf-8",
-                                   "", "Forbidden\n", !is_head);
-                close(client_fd);
-                continue;
-            }
-
-            int file_fd = open_public_file(file_path);
-            int retry_successful = 0;
-            char retry_file_path[2060];
-            if (file_fd < 0) {
-                // Retry for file_path with .html
-                const char *dot = strchr(file_path, '.');
-                if (dot == NULL) {
-                    snprintf(retry_file_path, sizeof retry_file_path, "%s.html",
-                             file_path);
-                    file_fd = open_public_file(retry_file_path);
-                    if (file_fd >= 0) {
-                        // There is a file in this path
-                        retry_successful = 1;
-                        file_path = retry_file_path;
-                    }
-                }
-                if (!retry_successful) {
-                    printf(" -> %s\n", status_text(404));
-                    send_full_response(client_fd, 404,
-                                       "text/html; charset=utf-8", "",
-                                       NOT_FOUND_PAGE, !is_head);
-                    close(client_fd);
-                    continue;
-                }
-            }
-
-            if (!is_get && !is_head) {
-                printf("  -> %s\n", status_text(405));
-                send_full_response(client_fd, 405, "text/plain; charset=utf-8",
-                                   "Allow: GET, HEAD\r\n",
-                                   "Method not allowed\n", 1);
-                close(file_fd);
-                close(client_fd);
-                continue;
-            }
-
-            printf("  -> 200 OK (file %s%s)\n", PUBLIC_DIR, file_path);
-            send_file(client_fd, file_fd, content_type_for(file_path), is_get);
-            close(file_fd);
-            close(client_fd);
-            continue;
-        }
-
-        if (!is_get && !is_head) {
-            printf("  -> 405 Method Not Allowed\n");
-            send_full_response(client_fd, 405, "text/plain; charset=utf-8",
-                               "Allow: GET, HEAD\r\n", "Method not allowed\n",
-                               1);
-            close(client_fd);
-            continue;
-        }
-
-        printf("  -> %s\n", status_text(status_code));
-        send_full_response(client_fd, status_code, route->content_type,
-                           extra_headers, route->body, is_get);
+        printf("--- connection closed\n");
         close(client_fd);
     }
 }
