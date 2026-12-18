@@ -1,7 +1,9 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -696,7 +698,24 @@ int handle_request(int client_fd, char *request, size_t *total) {
     return keep;
 }
 
+void serve_connection(int client_fd) {
+    struct timeval timeout = {0};
+    timeout.tv_sec = IDLE_SECONDS;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+
+    char request[MAX_REQUEST];
+    size_t total = 0;
+    printf("-- [%d] connection opened\n", (int)getpid());
+    while (handle_request(client_fd, request, &total)) {
+    }
+    printf("-- [%d] connection closed\n", (int)getpid());
+    close(client_fd);
+}
+
 int main(void) {
+    // flush output at every newline
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) {
         perror("socket");
@@ -731,6 +750,9 @@ int main(void) {
     }
     printf("Listening on http://localhost:%d\n", PORT);
 
+    // finished children are cleaned up automatically
+    signal(SIGCHLD, SIG_IGN);
+
     for (;;) {
         int client_fd = accept(server_fd, NULL, NULL);
         if (client_fd < 0) {
@@ -738,17 +760,19 @@ int main(void) {
             continue;
         }
 
-        struct timeval timeout = {0};
-        timeout.tv_sec = IDLE_SECONDS;
-        setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                   sizeof timeout);
+        pid_t pid = fork();
 
-        char request[MAX_REQUEST];
-        size_t total = 0;
-        printf("-- connection opened\n");
-        while (handle_request(client_fd, request, &total)) {
+        if (pid < 0) {
+            perror("fork");
+            close(client_fd);
+            continue;
         }
-        printf("--- connection closed\n");
+
+        if (pid == 0) {
+            close(server_fd);
+            serve_connection(client_fd);
+            exit(0);
+        }
         close(client_fd);
     }
 }
