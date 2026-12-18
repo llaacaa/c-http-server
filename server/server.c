@@ -594,7 +594,7 @@ int handle_request(int client_fd, char *request, size_t *total) {
             send_full_response(client_fd, 405, "text/plain; charset=utf-8",
                                "Allow: POST\r\n", "Method not allowed\n",
                                !is_head, keep);
-            return 0;
+            return keep;
         }
 
         char decoded[MAX_BODY + 1];
@@ -607,8 +607,9 @@ int handle_request(int client_fd, char *request, size_t *total) {
                  content_length, body, decoded);
 
         printf("  -> 200 OK (echo)\n");
-        send_response(client_fd, 200, reply);
-        return 0;
+        send_full_response(client_fd, 200, "text/plain; charset=utf-8", "",
+                           reply, 1, keep);
+        return keep;
     }
 
     const int trailing_slash =
@@ -637,7 +638,7 @@ int handle_request(int client_fd, char *request, size_t *total) {
             printf(" -> %s\n", status_text(403));
             send_full_response(client_fd, 403, "text/plain; charset=utf-8", "",
                                "Forbidden\n", !is_head, keep);
-            return 0;
+            return keep;
         }
 
         int file_fd = open_public_file(file_path);
@@ -660,7 +661,7 @@ int handle_request(int client_fd, char *request, size_t *total) {
                 printf(" -> %s\n", status_text(404));
                 send_full_response(client_fd, 404, "text/html; charset=utf-8",
                                    "", NOT_FOUND_PAGE, !is_head, keep);
-                return 0;
+                return keep;
             }
         }
 
@@ -670,7 +671,7 @@ int handle_request(int client_fd, char *request, size_t *total) {
                                "Allow: GET, HEAD\r\n", "Method not allowed\n",
                                1, keep);
             close(file_fd);
-            return 0;
+            return keep;
         }
 
         printf("  -> 200 OK (file %s%s)\n", PUBLIC_DIR, file_path);
@@ -685,7 +686,7 @@ int handle_request(int client_fd, char *request, size_t *total) {
         send_full_response(client_fd, 405, "text/plain; charset=utf-8",
                            "Allow: GET, HEAD\r\n", "Method not allowed\n", 1,
                            keep);
-        return 0;
+        return keep;
     }
 
     printf("  -> %s\n", status_text(status_code));
