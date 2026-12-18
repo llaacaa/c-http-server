@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#define PORT 8080
+#define PORT "8080"
 #define MAX_REQUEST 8192
 #define PUBLIC_DIR "public"
 #define MAX_HEADERS 32
@@ -698,6 +699,58 @@ int handle_request(int client_fd, char *request, size_t *total) {
     return keep;
 }
 
+int open_listener(void) {
+    struct addrinfo hints = {0};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+
+    struct addrinfo *results;
+    int err = getaddrinfo(NULL, PORT, &hints, &results);
+    if (err != 0) {
+        fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(err));
+        return -1;
+    }
+
+    struct addrinfo *chosen = results;
+    for (struct addrinfo *p = results; p != NULL; p = p->ai_next) {
+        if (p->ai_family == AF_INET6) {
+            chosen = p;
+            break;
+        }
+    }
+
+    int fd =
+        socket(chosen->ai_family, chosen->ai_socktype, chosen->ai_protocol);
+    if (fd < 0) {
+        perror("socket");
+        freeaddrinfo(results);
+        return -1;
+    }
+
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    if (chosen->ai_family == AF_INET6) {
+        int no = 0;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof no);
+    }
+
+    if (bind(fd, chosen->ai_addr, chosen->ai_addrlen) < 0) {
+        perror("bind");
+        freeaddrinfo(results);
+        close(fd);
+        return -1;
+    }
+    freeaddrinfo(results);
+
+    if (listen(fd, 10) < 0) {
+        perror("listen");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 void serve_connection(int client_fd) {
     struct timeval timeout = {0};
     timeout.tv_sec = IDLE_SECONDS;
@@ -716,48 +769,32 @@ int main(void) {
     // flush output at every newline
     setvbuf(stdout, NULL, _IOLBF, 0);
 
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int server_fd = open_listener();
     if (server_fd < 0) {
-        perror("socket");
         return 1;
     }
-
-    /*
-    Preventing Adress already in use when you restart
-    a server shortly after stopping it
-    */
-    int yes = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
-
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-
-    /*
-    bind() works for IPv4, IPv6 and other kinds of address
-    so it takes a pointer to a generic struct sockaddr
-    */
-
-    if (bind(server_fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
-        perror("bind");
-        return 1;
-    }
-
-    if (listen(server_fd, 10) < 0) {
-        perror("listen");
-        return 1;
-    }
-    printf("Listening on http://localhost:%d\n", PORT);
+    printf("Listening on http://localhost:%s\n", PORT);
 
     // finished children are cleaned up automatically
     signal(SIGCHLD, SIG_IGN);
 
     for (;;) {
-        int client_fd = accept(server_fd, NULL, NULL);
+
+        struct sockaddr_storage client_addr;
+        socklen_t addr_len = sizeof client_addr;
+        int client_fd =
+            accept(server_fd, (struct sockaddr *)&client_addr, &addr_len);
         if (client_fd < 0) {
             perror("accept");
             continue;
+        }
+
+        char host[NI_MAXHOST];
+        char port[NI_MAXSERV];
+        if (getnameinfo((struct sockaddr *)&client_addr, addr_len, host,
+                        sizeof host, port, sizeof port,
+                        NI_NUMERICHOST | NI_NUMERICSERV) == 0) {
+            printf("-- connection from %s port %s\n", host, port);
         }
 
         pid_t pid = fork();
